@@ -1,0 +1,710 @@
+#!/usr/bin/expect -f
+# -*- coding: utf-8 -*-
+
+# Claude Code watchdog proxy v5.2
+
+fconfigure stdin  -encoding binary -translation binary -buffering none -blocking 0
+fconfigure stdout -encoding binary -translation binary -buffering none
+fconfigure stderr -encoding binary -translation binary -buffering none
+
+set timeout -1
+exp_internal 0
+log_user 0
+
+# -----------------------------------------------------------------------------
+# Config
+# -----------------------------------------------------------------------------
+if {![info exists env(DEBUG)]} { set env(DEBUG) "0" }
+set DEBUG [expr {$env(DEBUG) ne "0"}]
+
+set prompt_idle_limit       90
+set auto_cooldown            8
+set interaction_lock_time   15
+set user_grace_period       20
+set max_buffer_bytes     120000
+
+set launch_cmd [list ~/.nvidia-claude-proxy/run-claude.sh]
+
+set auto_menu_choice        "1"
+set auto_yes                "yes"
+set auto_continue_short     "continue"
+set auto_continue_msg "The research goal has not been achieved yet. Develop, execute, and iteratively refine the code to ensure it satisfies the requirements of this research. The task shall be deemed complete only when all expected requirements are fully realized through the program's output Do not conclude until you have thoroughly covered every aspect."
+
+# Arrow-key navigation
+set KEY_ENTER   "\r"
+set KEY_UP      "\033\[A"
+set KEY_DOWN    "\033\[B"
+set ARROW_UP_COUNT 0
+
+# -----------------------------------------------------------------------------
+# State
+# -----------------------------------------------------------------------------
+set last_output_ts         [clock seconds]
+set last_auto_ts           0
+set last_user_ts           0
+set interaction_lock_until 0
+set recent_buffer          ""
+set child_eof              0
+set forever                0
+set agent_state            "THINKING"
+set consecutive_done_count 0
+
+# split busy flags to avoid deadlock
+set output_handler_busy    0
+set auto_handler_busy      0
+
+set stdin_handler_active   0
+set saved_tty_mode         ""
+set arrow_menu_sent_ts     0
+
+# -----------------------------------------------------------------------------
+# Utils
+# -----------------------------------------------------------------------------
+proc now {} { clock seconds }
+
+proc dbg {msg} {
+    global DEBUG
+    if {$DEBUG} { send_user "\[DBG\] $msg\n" }
+}
+
+proc safe_regexp {pattern text} {
+    if {[catch {regexp -nocase -- $pattern $text} ok]} { return 0 }
+    return $ok
+}
+
+proc allow_auto {} {
+    global last_auto_ts auto_cooldown
+    set t [now]
+    if {($t - $last_auto_ts) < $auto_cooldown} { return 0 }
+    set last_auto_ts $t
+    return 1
+}
+
+proc lock_interaction {} {
+    global interaction_lock_until interaction_lock_time
+    set interaction_lock_until [expr {[now] + $interaction_lock_time}]
+}
+
+proc interaction_locked {} {
+    global interaction_lock_until
+    expr {[now] < $interaction_lock_until}
+}
+
+proc user_recently_active {} {
+    global last_user_ts user_grace_period
+    expr {([now] - $last_user_ts) < $user_grace_period}
+}
+
+# -----------------------------------------------------------------------------
+# Buffer
+# -----------------------------------------------------------------------------
+proc append_recent {txt} {
+    global recent_buffer max_buffer_bytes
+    append recent_buffer $txt
+    set n [string length $recent_buffer]
+    if {$n > $max_buffer_bytes} {
+        set recent_buffer [string range $recent_buffer [expr {$n - $max_buffer_bytes}] end]
+    }
+}
+
+proc tail_text {{n 8000}} {
+    global recent_buffer
+    set len [string length $recent_buffer]
+    if {$len <= $n} { return $recent_buffer }
+    string range $recent_buffer [expr {$len - $n}] end
+}
+
+proc tail_lines {{n 50}} {
+    set txt [tail_text 25000]
+    set lines [split $txt "\n"]
+    set total [llength $lines]
+    if {$total <= $n} { return $lines }
+    lrange $lines [expr {$total - $n}] end
+}
+
+proc tail_lines_str {{n 50}} {
+    join [tail_lines $n] "\n"
+}
+
+# -----------------------------------------------------------------------------
+# ANSI filters
+# -----------------------------------------------------------------------------
+proc strip_ansi {s} {
+    set x $s
+    regsub -all {\x1b\[[0-9;?]*[ -/]*[@-~]} $x "" x
+    regsub -all {\x1b[@-_]} $x "" x
+    regsub -all {\x1b\][^\x07\x1b]*(\x07|\x1b\\)} $x "" x
+    regsub -all {\r} $x "" x
+    return $x
+}
+
+proc filter_for_display {s} {
+    set x $s
+    regsub -all {\x1b\[(\?|>)?[0-9;]*c} $x "" x
+    regsub -all {\x1b\[[0-9;]*R} $x "" x
+    regsub -all {\x1b\[[0-9;?]*n} $x "" x
+    regsub -all {\x1b\[\?[0-9;]*\$p} $x "" x
+    regsub -all {\x1b\][^\x07\x1b]*(\x07|\x1b\\)} $x "" x
+    regsub -all {\x1bP.*?\x1b\\} $x "" x
+    regsub -all {\x1b\[\?25[hl]} $x "" x
+    return $x
+}
+
+proc filter_stdin {s} {
+    set x $s
+    regsub -all {\x1b\[(\?|>)?[0-9;]*c} $x "" x
+    regsub -all {\x1b\[[0-9;]*R} $x "" x
+    regsub -all {\x1b\[[0-9;?]*n} $x "" x
+    return $x
+}
+
+# -----------------------------------------------------------------------------
+# TTY
+# -----------------------------------------------------------------------------
+proc save_and_set_raw_tty {} {
+    global saved_tty_mode
+    if {[catch {exec sh -c "stty -g </dev/tty 2>/dev/null"} mode]} {
+        set saved_tty_mode ""
+        return
+    }
+    set saved_tty_mode [string trim $mode]
+    catch {exec sh -c "stty raw -echo </dev/tty 2>/dev/null"}
+}
+
+proc restore_tty {} {
+    global saved_tty_mode
+    if {$saved_tty_mode ne ""} {
+        catch {exec sh -c "stty $saved_tty_mode </dev/tty 2>/dev/null"}
+    }
+    catch {exec sh -c "stty sane </dev/tty 2>/dev/null"}
+    catch {exec sh -c "stty echo </dev/tty 2>/dev/null"}
+    catch {exec sh -c "stty icanon </dev/tty 2>/dev/null"}
+    send_user "\033c\033\[?25h"
+}
+
+proc cleanup_and_exit {{code 0}} {
+    global child_eof forever stdin_handler_active
+    if {$stdin_handler_active} {
+        fileevent stdin readable {}
+        set stdin_handler_active 0
+    }
+    if {!$child_eof} {
+        catch {close}
+        catch {wait}
+    }
+    restore_tty
+    set forever 1
+    exit $code
+}
+
+# -----------------------------------------------------------------------------
+# stdin handler guard
+# -----------------------------------------------------------------------------
+proc ensure_stdin_handler {} {
+    global stdin_handler_active child_eof
+
+    if {$child_eof} { return }
+
+    if {[catch {eof stdin} is_eof] || $is_eof} {
+        dbg "stdin EOF detected in watchdog"
+        cleanup_and_exit 0
+        return
+    }
+
+    set current_handler [fileevent stdin readable]
+    if {$current_handler eq "" && $stdin_handler_active} {
+        dbg "stdin handler lost, re-registering"
+        fileevent stdin readable on_user_input
+    }
+
+    after 5000 ensure_stdin_handler
+}
+
+# -----------------------------------------------------------------------------
+# Detection
+# -----------------------------------------------------------------------------
+proc detect_prompt_like {txt} {
+    set t [string tolower $txt]
+    set pats {
+        {shall i}
+        {should i}
+        {would you like}
+        {do you want me to}
+        {please choose}
+        {select an option}
+        {how would you like me to proceed}
+        {proceed\?}
+        {continue\?}
+        {ready to proceed}
+        {correct\?}
+        {done\?}
+        {\? for shortcuts}
+        {❯}
+    }
+    foreach p $pats {
+        if {[safe_regexp $p $t]} { return 1 }
+    }
+    return 0
+}
+
+proc update_agent_state {} {
+    global agent_state last_output_ts
+    set idle [expr {[now] - $last_output_ts}]
+    set tail [tail_text 3000]
+    set lines [split $tail "\n"]
+    set last_line [string trim [lindex $lines end]]
+    set prev_line [string trim [lindex $lines end-1]]
+
+    set at_prompt 0
+    if {[safe_regexp {^[>][ \t]*$} $last_line] || [safe_regexp {^[>][ \t]} $last_line]} { set at_prompt 1 }
+    if {[safe_regexp {^[>][ \t]*$} $prev_line] || [safe_regexp {^[>][ \t]} $prev_line]} { set at_prompt 1 }
+    if {[detect_prompt_like $tail]} { set at_prompt 1 }
+
+    if {$idle < 5} {
+        set agent_state "THINKING"
+    } elseif {$at_prompt || $idle > 30} {
+        set agent_state "WAITING"
+    } else {
+        set agent_state "THINKING"
+    }
+    dbg "state=$agent_state idle=${idle}s"
+}
+
+# -----------------------------------------------------------------------------
+# Claude Code skill confirm detection
+# Detect prompts like:
+#   Use skill "novelty-check"?
+#   ...
+#   Do you want to proceed?
+#   1. Yes
+#   2. Yes, and don't ask again ...
+#   3. No
+# -----------------------------------------------------------------------------
+proc detect_skill_confirm {} {
+    set tail [string tolower [tail_text 8000]]
+
+    # broad but specific enough for Claude Code skill activation prompts
+    set has_skill_prompt 0
+    if {[safe_regexp {use skill} $tail]} { set has_skill_prompt 1 }
+    if {[safe_regexp {initializing} $tail] && [safe_regexp {do you want to proceed} $tail]} { set has_skill_prompt 1 }
+
+    if {!$has_skill_prompt} { return 0 }
+    if {![safe_regexp {do you want to proceed} $tail]} { return 0 }
+
+    if {[safe_regexp {1\.\s*yes} $tail]} { return 1 }
+    if {[safe_regexp {2\.\s*yes,\s*and\s*don't\s*ask\s*again} $tail]} { return 1 }
+    if {[safe_regexp {3\.\s*no} $tail]} { return 1 }
+
+    return 0
+}
+
+# -----------------------------------------------------------------------------
+# Arrow-like menu detection
+# Keep this, but don't rely on it as the only path.
+# -----------------------------------------------------------------------------
+proc detect_arrow_menu {} {
+    global recent_buffer
+    set raw_tail [string range $recent_buffer \
+        [expr {max(0,[string length $recent_buffer]-6000)}] end]
+
+    set clean [strip_ansi $raw_tail]
+
+    # If there is some current-selection marker plus selectable options,
+    # treat it as arrow-ish menu. We no longer require true arrow semantics.
+    set has_marker 0
+    if {[safe_regexp {❯} $clean]} { set has_marker 1 }
+    if {[safe_regexp {^[[:space:]]*[>]} $clean]} { set has_marker 1 }
+
+    set option_count 0
+    foreach line [split $clean "\n"] {
+        set t [string trim $line]
+        if {$t eq ""} { continue }
+
+        if {[safe_regexp {^[❯>\* -]*[1-9][\]\).]?\s+\S} $t]} {
+            incr option_count
+            continue
+        }
+
+        if {[string length $t] > 1 &&
+            ([string index $t 0] eq "❯" ||
+             [safe_regexp {^[○●◉◎\-\*>]} $t] ||
+             [safe_regexp {^\(\s*\)} $t])} {
+            incr option_count
+        }
+    }
+
+    expr {$has_marker && $option_count >= 1}
+}
+
+proc send_arrow_menu_first {} {
+    global spawn_id child_eof KEY_UP KEY_ENTER ARROW_UP_COUNT
+    if {$child_eof} { return }
+
+    dbg "arrow-menu: scrolling to top ($ARROW_UP_COUNT x UP) then Enter"
+    for {set i 0} {$i < $ARROW_UP_COUNT} {incr i} {
+        if {[catch {send -i $spawn_id -- $KEY_UP} err]} {
+            dbg "send UP failed: $err"
+            set child_eof 1
+            return
+        }
+        after 30
+    }
+    after 100
+    if {[catch {send -i $spawn_id -- $KEY_ENTER} err]} {
+        dbg "send Enter failed: $err"
+        set child_eof 1
+    }
+}
+
+# -----------------------------------------------------------------------------
+# Numeric menu detection
+# -----------------------------------------------------------------------------
+proc is_menu {} {
+    set lines [tail_lines 50]
+    if {[llength $lines] < 3} { return 0 }
+
+    set count 0
+    set has_header 0
+
+    foreach l $lines {
+        set t  [string trim $l]
+        set tl [string tolower $t]
+
+        if {[safe_regexp {(select|choose|option|menu|action|which one|what would you|do you want to proceed|proceed\?|continue\?)} $tl]} {
+            incr has_header
+        }
+
+        if {[safe_regexp {^[❯>\* -]*[1-9][\]\).]?\s+\S} $t]} {
+            if {![safe_regexp {^\d{2,}} $t]} {
+                incr count
+            }
+        }
+    }
+
+    expr {$count >= 2 && $has_header >= 1}
+}
+
+proc detect_yesno {} {
+    set tail [string tolower [tail_text 4000]]
+    set pats {
+        {\(yes/no\)}
+        {yes / no}
+        {yes or no}
+        {\[y/n\]}
+        {\[y/n/p\]}
+        {confirm}
+        {ok to proceed}
+        {continue.*\byes\b}
+        {run.*\byes\b}
+    }
+    foreach p $pats { if {[safe_regexp $p $tail]} { return 1 } }
+    return 0
+}
+
+proc detect_continue_question {} {
+    set tail [string tolower [tail_text 5000]]
+    set pats {
+        {would you like me to continue}
+        {do you want me to continue}
+        {should i continue}
+        {shall i continue}
+        {should i proceed}
+        {shall i proceed}
+        {can i continue}
+        {keep going\?}
+        {go ahead\?}
+        {how would you like me to proceed}
+        {let me know if you want}
+        {please let me know}
+    }
+    foreach p $pats { if {[safe_regexp $p $tail]} { return 1 } }
+    return 0
+}
+
+proc detect_false_completion {} {
+    global agent_state consecutive_done_count
+    if {$agent_state ne "WAITING"} {
+        set consecutive_done_count 0
+        return 0
+    }
+
+    set tail [string tolower [tail_lines_str 20]]
+    set strong_done 0
+    set pats {
+        {i('ve| have| am) (completely )?done}
+        {task (has been|is) (done|complete|finished)}
+        {final (answer|summary|report|result)}
+        {objective (has been|is) (met|achieved)}
+        {mission accomplished}
+        {this (task|research|analysis) is complete}
+        {novelty check complete}
+        {appears to be novel}
+        {no direct prior work}
+    }
+    foreach p $pats {
+        if {[safe_regexp $p $tail]} { set strong_done 1; break }
+    }
+
+    if {!$strong_done} {
+        if {[safe_regexp {(done|completed|finished|all set)} $tail]} {
+            incr consecutive_done_count
+        } else {
+            set consecutive_done_count 0
+        }
+        return 0
+    }
+
+    incr consecutive_done_count
+    dbg "false_completion_detected count=$consecutive_done_count"
+    return 1
+}
+
+proc requires_human_input {} {
+    set tail [string tolower [tail_text 7000]]
+    set pats {
+        {enter your api key}
+        {api key:}
+        {password:}
+        {passphrase:}
+        {verification code}
+        {2fa}
+        {one.time code}
+        {personal access token}
+        {paste the token}
+        {input file path}
+        {enter absolute path}
+        {press enter to continue manually}
+    }
+    foreach p $pats {
+        if {[safe_regexp $p $tail]} { return 1 }
+    }
+    return 0
+}
+
+# -----------------------------------------------------------------------------
+# send wrapper
+# -----------------------------------------------------------------------------
+proc send_cmd {txt {reason ""}} {
+    global spawn_id child_eof
+    if {$child_eof} { return }
+    if {$reason ne ""} { dbg "auto-send ($reason): $txt" }
+    if {[catch {send -i $spawn_id -- "$txt\r"} err]} {
+        dbg "send failed: $err"
+        set child_eof 1
+    }
+}
+
+# -----------------------------------------------------------------------------
+# Auto policy
+# -----------------------------------------------------------------------------
+proc maybe_auto_handle {} {
+    global auto_menu_choice auto_yes auto_continue_short auto_continue_msg
+    global arrow_menu_sent_ts auto_cooldown
+    global auto_handler_busy child_eof
+
+    if {$child_eof || $auto_handler_busy} { return }
+    set auto_handler_busy 1
+
+    catch {
+        update_agent_state
+
+        if {[interaction_locked] || [user_recently_active]} {
+            set auto_handler_busy 0
+            return
+        }
+
+        if {[requires_human_input]} {
+            dbg "human input required"
+            set auto_handler_busy 0
+            return
+        }
+
+        # 1) Claude Code skill confirm: prefer explicit numeric choice "1"
+        if {[detect_skill_confirm]} {
+            dbg "skill confirm detected"
+            if {[allow_auto]} {
+                send_cmd "1" "skill-confirm"
+                lock_interaction
+            }
+            set auto_handler_busy 0
+            return
+        }
+
+        # 2) Arrow-like menu: if truly interactive/current-selection style, press Enter
+        if {[detect_arrow_menu]} {
+            set t [now]
+            if {($t - $arrow_menu_sent_ts) >= $auto_cooldown} {
+                set arrow_menu_sent_ts $t
+                send_arrow_menu_first
+                lock_interaction
+            }
+            set auto_handler_busy 0
+            return
+        }
+
+        # 3) Numeric menu
+        if {[is_menu]} {
+            if {[allow_auto]} {
+                send_cmd $auto_menu_choice "menu"
+                lock_interaction
+            }
+            set auto_handler_busy 0
+            return
+        }
+
+        # 4) Yes/No
+        if {[detect_yesno]} {
+            if {[allow_auto]} {
+                send_cmd $auto_yes "yes-no"
+                lock_interaction
+            }
+            set auto_handler_busy 0
+            return
+        }
+
+        # 5) Continue question
+        if {[detect_continue_question]} {
+            if {[allow_auto]} {
+                send_cmd $auto_continue_short "continue-question"
+                lock_interaction
+            }
+            set auto_handler_busy 0
+            return
+        }
+
+        # 6) False completion
+        if {[detect_false_completion]} {
+            if {[allow_auto]} {
+                send_cmd $auto_continue_msg "false-completion"
+                lock_interaction
+            }
+            set auto_handler_busy 0
+            return
+        }
+    }
+
+    set auto_handler_busy 0
+}
+
+# -----------------------------------------------------------------------------
+# Handlers
+# -----------------------------------------------------------------------------
+proc on_child_output {} {
+    global expect_out last_output_ts child_eof output_handler_busy forever
+    if {$child_eof || $output_handler_busy} { return }
+    set output_handler_busy 1
+
+    catch {
+        if {![info exists expect_out(buffer)]} {
+            set output_handler_busy 0
+            return
+        }
+        set raw $expect_out(buffer)
+
+        if {$raw eq ""} {
+            dbg "child EOF"
+            set child_eof 1
+            set forever 1
+            set output_handler_busy 0
+            return
+        }
+
+        set last_output_ts [now]
+        append_recent [strip_ansi $raw]
+
+        set shown [filter_for_display $raw]
+        if {$shown ne ""} { send_user -- $shown }
+
+        maybe_auto_handle
+    }
+
+    set output_handler_busy 0
+}
+
+proc on_user_input {} {
+    global spawn_id last_user_ts child_eof stdin_handler_active
+
+    if {$child_eof} { return }
+
+    if {[catch {eof stdin} is_eof]} {
+        dbg "stdin eof check error"
+        cleanup_and_exit 0
+        return
+    }
+    if {$is_eof} {
+        dbg "stdin EOF"
+        cleanup_and_exit 0
+        return
+    }
+
+    set data ""
+    if {[catch {read stdin} data err]} {
+        dbg "read stdin error: $err"
+        return
+    }
+    if {$data eq ""} { return }
+
+    if {$data eq "\x03"} { catch {send -i $spawn_id -- "\x03"}; return }
+    if {$data eq "\x04"} { catch {send -i $spawn_id -- "\x04"}; return }
+
+    set filtered [filter_stdin $data]
+    if {$filtered eq ""} { return }
+
+    set last_user_ts [now]
+    if {[catch {send -i $spawn_id -- $filtered} err]} {
+        dbg "send failed: $err"
+        set child_eof 1
+        cleanup_and_exit 1
+    }
+}
+
+proc tick {} {
+    global child_eof last_output_ts prompt_idle_limit auto_continue_msg agent_state
+    if {$child_eof} { return }
+
+    if {![interaction_locked] && ![user_recently_active]} {
+        set idle [expr {[now] - $last_output_ts}]
+        if {$idle >= $prompt_idle_limit} {
+            update_agent_state
+            if {$agent_state eq "WAITING" && ![requires_human_input]} {
+                if {[allow_auto]} {
+                    dbg "idle nudge after ${idle}s"
+                    send_cmd $auto_continue_msg "idle-nudge"
+                    lock_interaction
+                }
+            }
+        }
+    }
+    after 2000 tick
+}
+
+# -----------------------------------------------------------------------------
+# Signals
+# -----------------------------------------------------------------------------
+trap { cleanup_and_exit 130 } SIGINT
+trap { cleanup_and_exit 143 } SIGTERM
+
+# -----------------------------------------------------------------------------
+# Startup
+# -----------------------------------------------------------------------------
+dbg "Starting Claude Code watchdog v5.2"
+save_and_set_raw_tty
+
+if {[catch {eval spawn -noecho $launch_cmd} err]} {
+    restore_tty
+    send_user "Failed to spawn: $err\r\n"
+    exit 1
+}
+dbg "Spawned PID $spawn_id"
+
+expect_background -i $spawn_id -re {(?s).} {
+    on_child_output
+}
+
+set stdin_handler_active 1
+fileevent stdin readable on_user_input
+after 2000 tick
+after 5000 ensure_stdin_handler
+
+vwait forever
+cleanup_and_exit 0
